@@ -14,7 +14,11 @@ import { bytecodeModuleLoaderCode } from './bytecodeLoader'
 const _require = createRequire(import.meta.url)
 
 function getBytecodeCompilerPath(): string {
-  return path.join(path.dirname(_require.resolve('electron-vite/package.json')), 'bin', 'electron-bytecode.cjs')
+  return path.join(
+    path.dirname(_require.resolve('@antdv-next/electron-vite/package.json')),
+    'bin',
+    'electron-bytecode.cjs'
+  )
 }
 
 function compileToBytecode(code: string): Promise<Buffer> {

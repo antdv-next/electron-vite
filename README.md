@@ -42,12 +42,12 @@
 ### Install
 
 ```sh
-npm i electron-vite -D
+npm i @antdv-next/electron-vite -D
 ```
 
 ### Development & Build
 
-In a project where `electron-vite` is installed, you can use `electron-vite` binary directly with `npx electron-vite` or add the npm scripts to your `package.json` file like this:
+In a project where `@antdv-next/electron-vite` is installed, you can use `electron-vite` binary directly with `npx electron-vite` or add the npm scripts to your `package.json` file like this:
 
 ```json
 {

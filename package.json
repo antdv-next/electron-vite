@@ -1,5 +1,5 @@
 {
-  "name": "electron-vite",
+  "name": "@antdv-next/electron-vite",
   "version": "6.0.0-beta.1",
   "description": "Electron build tooling based on Vite",
   "type": "module",
@@ -26,12 +26,15 @@
   "packageManager": "pnpm@10.12.4",
   "author": "Alex Wei<https://github.com/alex8088>",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/alex8088/electron-vite.git"
+    "url": "git+https://github.com/antdv-next/electron-vite.git"
   },
   "bugs": {
-    "url": "https://github.com/alex8088/electron-vite/issues"
+    "url": "https://github.com/antdv-next/electron-vite/issues"
   },
   "homepage": "https://electron-vite.org",
   "keywords": [
