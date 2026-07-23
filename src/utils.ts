@@ -69,17 +69,6 @@ export function loadPackageData(root = process.cwd()): PackageData | null {
   return null
 }
 
-export function isFilePathESM(filePath: string): boolean {
-  if (/\.m[jt]s$/.test(filePath) || filePath.endsWith('.ts')) {
-    return true
-  } else if (/\.c[jt]s$/.test(filePath)) {
-    return false
-  } else {
-    const pkg = loadPackageData()
-    return pkg?.type === 'module'
-  }
-}
-
 type DeepWritable<T> =
   T extends ReadonlyArray<unknown>
     ? { -readonly [P in keyof T]: DeepWritable<T[P]> }

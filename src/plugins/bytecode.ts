@@ -3,10 +3,11 @@ import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
 import colors from 'picocolors'
 import { type Plugin, type LibraryOptions, type Rolldown, normalizePath } from 'vite'
-import * as babel from '@babel/core'
 import MagicString from 'magic-string'
 import { getElectronPath } from '../electron'
 import { toRelativePath } from '../utils'
+import { transformBytecodeChunk } from './bytecodeTransform'
+import { bytecodeModuleLoaderCode } from './bytecodeLoader'
 
 // Inspired by https://github.com/bytenode/bytenode
 
@@ -64,87 +65,34 @@ function compileToBytecode(code: string): Promise<Buffer> {
   })
 }
 
-const bytecodeModuleLoaderCode = [
-  `"use strict";`,
-  `const fs = require("fs");`,
-  `const path = require("path");`,
-  `const vm = require("vm");`,
-  `const v8 = require("v8");`,
-  `const Module = require("module");`,
-  `v8.setFlagsFromString("--no-lazy");`,
-  `v8.setFlagsFromString("--no-flush-bytecode");`,
-  `const FLAG_HASH_OFFSET = 12;`,
-  `const SOURCE_HASH_OFFSET = 8;`,
-  `let dummyBytecode;`,
-  `function setFlagHashHeader(bytecodeBuffer) {`,
-  `  if (!dummyBytecode) {`,
-  `    const script = new vm.Script("", {`,
-  `      produceCachedData: true`,
-  `    });`,
-  `    dummyBytecode = script.createCachedData();`,
-  `  }`,
-  `  dummyBytecode.slice(FLAG_HASH_OFFSET, FLAG_HASH_OFFSET + 4).copy(bytecodeBuffer, FLAG_HASH_OFFSET);`,
-  `};`,
-  `function getSourceHashHeader(bytecodeBuffer) {`,
-  `  return bytecodeBuffer.slice(SOURCE_HASH_OFFSET, SOURCE_HASH_OFFSET + 4);`,
-  `};`,
-  `function buffer2Number(buffer) {`,
-  `  let ret = 0;`,
-  `  ret |= buffer[3] << 24;`,
-  `  ret |= buffer[2] << 16;`,
-  `  ret |= buffer[1] << 8;`,
-  `  ret |= buffer[0];`,
-  `  return ret;`,
-  `};`,
-  `Module._extensions[".jsc"] = Module._extensions[".cjsc"] = function (module, filename) {`,
-  `  const bytecodeBuffer = fs.readFileSync(filename);`,
-  `  if (!Buffer.isBuffer(bytecodeBuffer)) {`,
-  `    throw new Error("BytecodeBuffer must be a buffer object.");`,
-  `  }`,
-  `  setFlagHashHeader(bytecodeBuffer);`,
-  `  const length = buffer2Number(getSourceHashHeader(bytecodeBuffer));`,
-  `  let dummyCode = "";`,
-  `  if (length > 1) {`,
-  `    dummyCode = "\\"" + "\\u200b".repeat(length - 2) + "\\"";`,
-  `  }`,
-  `  const script = new vm.Script(dummyCode, {`,
-  `    filename: filename,`,
-  `    lineOffset: 0,`,
-  `    displayErrors: true,`,
-  `    cachedData: bytecodeBuffer`,
-  `  });`,
-  `  if (script.cachedDataRejected) {`,
-  `    throw new Error("Invalid or incompatible cached data (cachedDataRejected)");`,
-  `  }`,
-  `  const require = function (id) {`,
-  `    return module.require(id);`,
-  `  };`,
-  `  require.resolve = function (request, options) {`,
-  `    return Module._resolveFilename(request, module, false, options);`,
-  `  };`,
-  `  if (process.mainModule) {`,
-  `    require.main = process.mainModule;`,
-  `  }`,
-  `  require.extensions = Module._extensions;`,
-  `  require.cache = Module._cache;`,
-  `  const compiledWrapper = script.runInThisContext({`,
-  `    filename: filename,`,
-  `    lineOffset: 0,`,
-  `    columnOffset: 0,`,
-  `    displayErrors: true`,
-  `  });`,
-  `  const dirname = path.dirname(filename);`,
-  `  const args = [module.exports, require, module, filename, dirname, process, global];`,
-  `  return compiledWrapper.apply(module.exports, args);`,
-  `};`
-]
-
 const bytecodeChunkExtensionRE = /.(jsc|cjsc)$/
 
 export interface BytecodeOptions {
   chunkAlias?: string | string[]
+  /**
+   * Lower arrow functions to function expressions before compiling to bytecode.
+   *
+   * Historically enabled by default, but `bin/electron-bytecode.cjs` compiles
+   * with `--no-lazy`, which makes V8 emit reusable bytecode for arrow functions
+   * just like any other function. Verified across Electron 19 → 43: every arrow
+   * form loads correctly without this, and the code cache exposes exactly as
+   * much of an arrow body as it does of a regular function body — so it buys
+   * neither correctness nor obfuscation.
+   *
+   * Run `pnpm run verify:bytecode --versions <list>` to re-check when the
+   * supported Electron range moves.
+   *
+   * @default false
+   */
   transformArrowFunctions?: boolean
   removeBundleJS?: boolean
+  /**
+   * String literals to hide from the emitted bytecode.
+   *
+   * V8's code cache keeps string literals in plaintext, so anything sensitive
+   * is greppable straight out of the `.jsc` file. Listed strings are rewritten
+   * to a `String.fromCharCode` call instead.
+   */
   protectedStrings?: string[]
 }
 
@@ -158,7 +106,7 @@ export function bytecodePlugin(options: BytecodeOptions = {}): Plugin | null {
     return null
   }
 
-  const { chunkAlias = [], transformArrowFunctions = true, removeBundleJS = true, protectedStrings = [] } = options
+  const { chunkAlias = [], transformArrowFunctions = false, removeBundleJS = true, protectedStrings = [] } = options
   const _chunkAlias = Array.isArray(chunkAlias) ? chunkAlias : [chunkAlias]
 
   const transformAllChunks = _chunkAlias.length === 0
@@ -166,24 +114,20 @@ export function bytecodePlugin(options: BytecodeOptions = {}): Plugin | null {
     return transformAllChunks || _chunkAlias.some(alias => alias === chunkName)
   }
 
-  const plugins: babel.PluginItem[] = []
+  const _protectedStrings = new Set(protectedStrings)
 
-  if (transformArrowFunctions) {
-    plugins.push('@babel/plugin-transform-arrow-functions')
-  }
-
-  if (protectedStrings.length > 0) {
-    plugins.push([protectStringsPlugin, { protectedStrings: new Set(protectedStrings) }])
-  }
-
-  const shouldTransformBytecodeChunk = plugins.length !== 0
+  const shouldTransformBytecodeChunk = transformArrowFunctions || _protectedStrings.size > 0
 
   const _transform = (
     code: string,
+    fileName: string,
     sourceMaps: boolean = false
   ): { code: string; map?: Rolldown.SourceMapInput } | null => {
-    const re = babel.transform(code, { plugins, sourceMaps })
-    return re ? { code: re.code || '', map: re.map } : null
+    return transformBytecodeChunk(code, fileName, {
+      transformArrowFunctions,
+      protectedStrings: _protectedStrings,
+      sourcemap: sourceMaps
+    })
   }
 
   const useStrict = '"use strict";'
@@ -222,7 +166,7 @@ export function bytecodePlugin(options: BytecodeOptions = {}): Plugin | null {
     },
     renderChunk(code, chunk, { sourcemap }): { code: string; map?: Rolldown.SourceMapInput } | null {
       if (supported && isBytecodeChunk(chunk.name) && shouldTransformBytecodeChunk) {
-        return _transform(code, !!sourcemap)
+        return _transform(code, chunk.fileName, !!sourcemap)
       }
       return null
     },
@@ -352,79 +296,4 @@ function resolveBuildOutputs(
     return libFormats.map(format => ({ ...outputs, format }))
   }
   return outputs
-}
-
-interface ProtectStringsPluginState extends babel.PluginPass {
-  opts: { protectedStrings: Set<string> }
-}
-
-function protectStringsPlugin(api: typeof babel & babel.ConfigAPI): babel.PluginObj<ProtectStringsPluginState> {
-  const { types: t } = api
-
-  function createFromCharCodeFunction(value: string): babel.types.CallExpression {
-    const charCodes = Array.from(value).map(s => s.charCodeAt(0))
-    const charCodeLiterals = charCodes.map(code => t.numericLiteral(code))
-
-    // String.fromCharCode
-    const memberExpression = t.memberExpression(t.identifier('String'), t.identifier('fromCharCode'))
-    // String.fromCharCode(...arr)
-    const callExpression = t.callExpression(memberExpression, [t.spreadElement(t.identifier('arr'))])
-    // return String.fromCharCode(...arr)
-    const returnStatement = t.returnStatement(callExpression)
-    // function (arr) { return ... }
-    const functionExpression = t.functionExpression(null, [t.identifier('arr')], t.blockStatement([returnStatement]))
-
-    // (function(...) { ... })([x, x, x])
-    return t.callExpression(functionExpression, [t.arrayExpression(charCodeLiterals)])
-  }
-
-  return {
-    name: 'protect-strings-plugin',
-    visitor: {
-      StringLiteral(path, state) {
-        // obj['property']
-        if (path.parentPath.isMemberExpression({ property: path.node, computed: true })) {
-          return
-        }
-
-        // { 'key': value }
-        if (path.parentPath.isObjectProperty({ key: path.node, computed: false })) {
-          return
-        }
-
-        // require('fs')
-        if (
-          path.parentPath.isCallExpression() &&
-          t.isIdentifier(path.parentPath.node.callee) &&
-          path.parentPath.node.callee.name === 'require' &&
-          path.parentPath.node.arguments[0] === path.node
-        ) {
-          return
-        }
-
-        // Only CommonJS is supported, import declaration and export declaration checks are ignored
-
-        const { value } = path.node
-        if (state.opts.protectedStrings.has(value)) {
-          path.replaceWith(createFromCharCodeFunction(value))
-        }
-      },
-      TemplateLiteral(path, state) {
-        // Must be a pure static template literal
-        // expressions must be empty (no ${variables})
-        // quasis must have only one element (meaning the entire string is a single static part).
-        if (path.node.expressions.length > 0 || path.node.quasis.length !== 1) {
-          return
-        }
-
-        // Extract the raw value of the template literal
-        // path.node.quasis[0].value.raw is used to get the raw string, including escape sequences
-        // path.node.quasis[0].value.cooked is used to get the processed/cooked string (with escape sequences handled)
-        const value = path.node.quasis[0].value.cooked
-        if (value && state.opts.protectedStrings.has(value)) {
-          path.replaceWith(createFromCharCodeFunction(value))
-        }
-      }
-    }
-  }
 }
